@@ -1,5 +1,6 @@
 import { verifyPolicy } from '../policy/document.js';
 import { check, fields, integer, MAX_SERIAL } from '../policy/shape.js';
+import { reconcileDelegations, snapshotGrants } from './delegation.js';
 import { recordChange } from './repository.js';
 
 function revision(q, serial) {
@@ -37,10 +38,14 @@ export function stage(q, identity, raw, now) {
     check(now < notAfter, 'policy_expired', 'Cannot stage an expired policy');
     q.run('INSERT INTO revisions VALUES (?, ?, ?, ?)', serial, verified.digest,
       JSON.stringify({ document: verified.document, signature: verified.signature }), now);
+    snapshotGrants(q, serial, verified.document, now);
     q.run('UPDATE station SET staged = ?, high_water = ?, last_change = ? WHERE singleton = 1',
       serial, serial, now);
     recordChange(q, now, 'staged', serial, state.staged, { digest: verified.digest });
-    return { serial, digest: verified.digest, staged: true, existing: false };
+    return { serial, digest: verified.digest, staged: true, existing: false,
+      delegations: verified.document.delegations.map((grant) => ({
+        grantSerial: grant.serial, group: grant.group, profile: grant.profile, zones: grant.zones,
+      })) };
   });
 }
 
@@ -67,8 +72,13 @@ export function activate(q, identity, options, now) {
     check(verified.document.notBefore <= now && now < verified.document.notAfter,
       'activation_window', 'Policy is outside its effective window');
     q.run('UPDATE station SET active = ?, staged = NULL, last_change = ? WHERE singleton = 1', serial, now);
-    recordChange(q, now, 'activated', serial, state.active, { digest: verified.digest });
-    return { serial, digest: verified.digest, replay: false };
+    // Re-bind every delegated sub-policy to the root scope now in force.
+    const reconciled = reconcileDelegations(q, identity,
+      { serial, digest: verified.digest, document: verified.document }, now,
+      { reason: 'root-cutover' });
+    recordChange(q, now, 'activated', serial, state.active,
+      { digest: verified.digest, delegationsReconciled: reconciled });
+    return { serial, digest: verified.digest, replay: false, reconciled };
   });
 }
 

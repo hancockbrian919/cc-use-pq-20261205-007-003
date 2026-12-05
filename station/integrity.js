@@ -1,4 +1,6 @@
+import { createPublicKey } from 'node:crypto';
 import { verifyPolicy } from '../policy/document.js';
+import { verifySubPolicy } from '../policy/delegation.js';
 
 function stateIssues(projected, row, issues) {
   if (row.high_water !== projected.highWater) {
@@ -73,6 +75,66 @@ function applyEvent(event, found, projected, issues) {
   projected.lastChange = event.at;
 }
 
+function grantKey(grant) {
+  return createPublicKey({ format: 'der', type: 'spki', key: Buffer.from(grant.public_key, 'base64') });
+}
+
+function inspectDelegations(q, revisions, issues) {
+  // Every persisted grant snapshot must match the signed root revision it came from.
+  for (const row of q.all('SELECT * FROM grants ORDER BY root_serial, grant_serial')) {
+    const found = revisions.get(row.root_serial);
+    if (!found) {
+      issues.add('grant-orphan');
+      continue;
+    }
+    const grant = found.document.delegations.find((entry) => entry.serial === row.grant_serial);
+    if (!grant || grant.group !== row.group || grant.profile !== row.profile
+      || grant.keyFingerprint !== row.key_fingerprint
+      || JSON.stringify(grant.zones) !== row.zones
+    || grant.notBefore !== row.not_before || grant.notAfter !== row.not_after) {
+      issues.add('grant-snapshot');
+    }
+  }
+  // Sub-policies must verify under the key of the grant they are pinned to,
+  // and their pointers/watermarks must be internally consistent.
+  for (const state of q.all('SELECT * FROM sub_state')) {
+    const grantRows = q.all('SELECT * FROM grants WHERE grant_serial = ?', state.grant_serial);
+    if (!grantRows.length) {
+      issues.add('sub-state-orphan');
+      continue;
+    }
+    const latest = grantRows.at(-1);
+    const key = grantKey(latest);
+    const stored = q.all('SELECT * FROM sub_revisions WHERE grant_serial = ?', state.grant_serial);
+    let highWater = 0;
+    for (const row of stored) {
+      try {
+        const policy = verifySubPolicy(JSON.parse(row.signed), key);
+        if (policy.document.serial !== row.serial || policy.digest !== row.digest) {
+          issues.add('sub-digest');
+        }
+      } catch {
+        issues.add('sub-signature');
+      }
+      highWater = Math.max(highWater, row.serial);
+    }
+    if (highWater !== state.high_water) {
+      issues.add('sub-watermark');
+    }
+    for (const pointer of [state.active, state.staged]) {
+      if (pointer !== null && !stored.some((row) => row.serial === pointer)) {
+        issues.add('sub-pointer');
+      }
+    }
+  }
+  for (const event of q.all('SELECT * FROM delegation_changes ORDER BY id')) {
+    if (!['sub-staged', 'sub-activated', 'sub-withdrawn', 'sub-expired', 'delegation-expired',
+      'delegation-revoked', 'delegation-shrunk', 'delegation-candidate-rejected'].includes(event.operation)) {
+      issues.add('unknown-delegation-event');
+    }
+  }
+}
+
 export function inspectIntegrity(q, identity) {
   return q.read(() => {
     const issues = new Set();
@@ -86,8 +148,12 @@ export function inspectIntegrity(q, identity) {
       issues.add('missing-stage-event');
     }
     stateIssues(projected, q.station(), issues);
+    inspectDelegations(q, revisions, issues);
+    const subCount = q.get('SELECT count(*) AS n FROM sub_revisions').n;
+    const grantCount = q.get('SELECT count(*) AS n FROM grants').n;
     return {
       station: identity.name, acceptedRevisions: revisions.size, eventCount: events.length,
+      grantSnapshots: grantCount, subRevisions: subCount,
       consistent: issues.size === 0, issues: [...issues],
     };
   });

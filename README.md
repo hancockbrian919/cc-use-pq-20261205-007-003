@@ -10,9 +10,10 @@
 npm test
 npm run build
 npm run acceptance
+npm run delegation-acceptance
 ```
 
-业务验收生成两座合成解析台的 Ed25519 签名及临时数据库，通过真实 DNS 查询比较两个分区，办理版本切换、重启、退场、预览和事后对账。端口使用关闭时可回收的随机本机端口。
+业务验收生成两座合成解析台的 Ed25519 签名及临时数据库，通过真实 DNS 查询比较两个分区，办理版本切换、重启、退场、预览和事后对账。端口使用关闭时可回收的随机本机端口。委派验收则用根密钥与三个独立小组密钥，实际办理授权、子目录发布、后缀缩小、撤销与在缩小后范围内重新取得授权，并用同一客户端的多次真实 DNS 查询核对根保留名、缩权后失效名、从未发布名和其他展区仍在服务的名字。
 
 ## 策略文件
 
@@ -44,6 +45,33 @@ node ops/cli.js activate --database gallery.sqlite --station gallery --public-ke
 node ops/cli.js serve --database gallery.sqlite --station gallery --public-key signer-public.pem --listen visitor:8053
 node ops/cli.js query --port 8053 --name schedule.public.event.test
 ```
+
+## 有边界的后缀委派
+
+中央不必为每个小组合并整份目录。根策略可携带至多 16 条 `delegations`，每条把小组 Ed25519 公钥（SPKI base64）、小组标识 `group`、单一分区 `profile`、若干后缀 `zones` 以及独立有效窗口绑定，由根私钥随根策略一起签名。同一分区内的授权后缀不得重叠（共享入口只能分别授给不同分区），后缀必须位于该分区已声明的后缀内，授权窗口必须落在根策略窗口内。根策略自己管理的记录名对小组保留：即使名称落在授权后缀内，子策略也不能签发同名记录。
+
+小组用自己的私钥执行 `sign-sub` 签发子策略。子策略通过 `grantSerial` 钉到具体授权，记录名只能落在该授权当前的后缀内，记录与策略窗口都不得越过授权窗口和根窗口。解析台在暂存、切换和每次查询时都对照**当前生效根策略**重新校验这条绑定，因此续签、撤销或父范围缩小后，晚到或序号更高的子版本都无法恢复已收回的名字。
+
+```sh
+node ops/cli.js sign-sub --input group-policy.json --private-key group-private.pem > group-signed.json
+node ops/cli.js stage-sub --database gallery.sqlite --station gallery --public-key signer-public.pem --input group-signed.json
+node ops/cli.js activate-sub --database gallery.sqlite --station gallery --public-key signer-public.pem --grant 7 --serial 1 --expects none
+node ops/cli.js withdraw-sub --database gallery.sqlite --station gallery --public-key signer-public.pem --grant 7 --serial 1 --reason operator-stop
+node ops/cli.js delegations --database gallery.sqlite --station gallery --public-key signer-public.pem
+node ops/cli.js sub-revision --database gallery.sqlite --station gallery --public-key signer-public.pem --grant 7 --serial 1
+node ops/cli.js delegation-changes --database gallery.sqlite --station gallery --public-key signer-public.pem --after 0 --limit 50
+```
+
+根策略每次切换都会持久化当时的授权快照，并把所有活动与候选子策略重新绑定到新范围：授权被删除时子目录标记 `delegation-revoked`，后缀缩小导致名字越界时标记 `delegation-shrunk`，未激活的候选被标记 `delegation-candidate-rejected`。其他小组的授权、根策略自己管理的保留名都不受影响。子策略序号按授权独立维护水位，旧序号无法回放；已撤销或缩权的授权只能在新根策略重新给出的范围内签发新子策略。
+
+回答与诊断区分三种状态：
+
+- 已发布且在窗口内：返回地址，出处 `provenance.kind` 为 `root`（根保留名）或 `delegated`，后者附带根序号与摘要、授权序号、小组、小组公钥指纹以及子策略序号与摘要。
+- 暂未发布：授权存在但小组没有活动目录，或子策略窗口未开始，返回 NXDOMAIN（`sub-not-yet-valid`、`delegation-unpublished` 的预置候选情形）。
+- 已无权发布：授权到期、子目录到期或被撤回而无替代，返回 REFUSED（`grant-expired`、`sub-expired`、`delegation-inactive`）；名字已不在任何授权后缀内时按未发布处理（NXDOMAIN）。
+
+`explain` 的 `publication` 同时给出 `notPublished` 与 `noAuthority`，`selection.grants` 列出覆盖该名的授权、其活动/暂存子序号和是否曾发布过。`audit` 额外校验授权快照与已签名根策略一致、子策略签名与其授权公钥匹配、子水位与指针自洽。
+
 
 ## 切换、查询和退场
 

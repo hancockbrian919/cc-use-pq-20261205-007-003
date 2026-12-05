@@ -4,6 +4,7 @@ import { parseArgs } from 'node:util';
 import { ask } from '../dns/client.js';
 import { launchProfiles } from '../dns/transport.js';
 import { signPolicy } from '../policy/document.js';
+import { signSubPolicy } from '../policy/delegation.js';
 import { check, id, MAX_SERIAL, MAX_MILLIS, textNumber } from '../policy/shape.js';
 import { createStation } from '../station/service.js';
 
@@ -113,6 +114,36 @@ const tasks = {
       return result;
     },
   },
+  'stage-sub': {
+    options: { input: string }, mandatory: ['input'],
+    run: (station, args) => station.stageSub(jsonFile(args.input)),
+  },
+  'activate-sub': {
+    options: { grant: string, serial: string, expects: string }, mandatory: ['grant', 'serial', 'expects'],
+    run: (station, args) => station.activateSub({
+      grantSerial: serial(args.grant, 'grant'),
+      serial: serial(args.serial),
+      expectedActive: args.expects === 'none' ? null : serial(args.expects, 'expects'),
+    }),
+  },
+  'withdraw-sub': {
+    options: { grant: string, serial: string, reason: string },
+    mandatory: ['grant', 'serial', 'reason'],
+    run: (station, args) => station.withdrawSub({
+      grantSerial: serial(args.grant, 'grant'), serial: serial(args.serial), reason: args.reason,
+    }),
+  },
+  delegations: { options: {}, mandatory: [], run: (station) => station.delegations() },
+  'sub-revision': {
+    options: { grant: string, serial: string }, mandatory: ['grant', 'serial'],
+    run: (station, args) => station.subRevision(serial(args.grant, 'grant'), serial(args.serial)),
+  },
+  'delegation-changes': {
+    options: { after: string, limit: string }, mandatory: [],
+    run: (station, args) => station.delegationChanges(
+      integer(args.after ?? '0', 0, Number.MAX_SAFE_INTEGER, 'after'),
+      integer(args.limit ?? '25', 1, 100, 'limit')),
+  },
 };
 
 function admin(command, args) {
@@ -183,16 +214,25 @@ function sign(args) {
   output(signPolicy(jsonFile(values.input), createPrivateKey(readBounded(values['private-key'], 8192))));
 }
 
+function signSub(args) {
+  const values = flags(args, { input: string, 'private-key': string }, ['input', 'private-key']);
+  output(signSubPolicy(jsonFile(values.input), createPrivateKey(readBounded(values['private-key'], 8192))));
+}
+
 try {
   const [command, ...args] = process.argv.slice(2);
   if (!command || command === '--help') {
-    process.stdout.write('展区 DNS 解析台: serve | sign | query | stage | activate | withdraw | status | changes | counters | preview | revision | explain | audit\n');
+    process.stdout.write('展区 DNS 解析台: serve | sign | sign-sub | query | stage | activate | withdraw | '
+      + 'stage-sub | activate-sub | withdraw-sub | delegations | sub-revision | delegation-changes | '
+      + 'status | changes | counters | preview | revision | explain | audit\n');
   } else if (command === 'serve') {
     await serve(args);
   } else if (command === 'query') {
     await query(args);
   } else if (command === 'sign') {
     sign(args);
+  } else if (command === 'sign-sub') {
+    signSub(args);
   } else if (Object.hasOwn(tasks, command)) {
     admin(command, args);
   } else {

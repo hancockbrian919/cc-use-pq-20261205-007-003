@@ -9,7 +9,8 @@ CREATE TABLE IF NOT EXISTS station (
   high_water INTEGER NOT NULL DEFAULT 0,
   active INTEGER,
   staged INTEGER,
-  last_change INTEGER NOT NULL DEFAULT 0
+  last_change INTEGER NOT NULL DEFAULT 0,
+  sub_generation INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE TABLE IF NOT EXISTS revisions (
   serial INTEGER PRIMARY KEY,
@@ -23,6 +24,43 @@ CREATE TABLE IF NOT EXISTS changes (
   operation TEXT NOT NULL,
   serial INTEGER NOT NULL REFERENCES revisions(serial),
   prior_serial INTEGER,
+  details TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS grants (
+  root_serial INTEGER NOT NULL REFERENCES revisions(serial),
+  grant_serial INTEGER NOT NULL,
+  "group" TEXT NOT NULL,
+  profile TEXT NOT NULL,
+  public_key TEXT NOT NULL,
+  key_fingerprint TEXT NOT NULL,
+  zones TEXT NOT NULL,
+  not_before INTEGER NOT NULL,
+  not_after INTEGER NOT NULL,
+  PRIMARY KEY(root_serial, grant_serial)
+) STRICT;
+CREATE TABLE IF NOT EXISTS sub_revisions (
+  grant_serial INTEGER NOT NULL,
+  serial INTEGER NOT NULL,
+  digest TEXT NOT NULL,
+  signed TEXT NOT NULL,
+  staged_at INTEGER NOT NULL,
+  PRIMARY KEY(grant_serial, serial)
+) STRICT;
+CREATE TABLE IF NOT EXISTS sub_state (
+  grant_serial INTEGER PRIMARY KEY,
+  high_water INTEGER NOT NULL DEFAULT 0,
+  active INTEGER,
+  staged INTEGER,
+  last_change INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE TABLE IF NOT EXISTS delegation_changes (
+  id INTEGER PRIMARY KEY,
+  at INTEGER NOT NULL,
+  operation TEXT NOT NULL,
+  root_serial INTEGER,
+  grant_serial INTEGER NOT NULL,
+  sub_serial INTEGER,
+  prior_sub_serial INTEGER,
   details TEXT NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS metrics (
@@ -60,11 +98,53 @@ export function openRepository(path, name, signer) {
   try {
     db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 2500;');
     const version = db.prepare('PRAGMA user_version').get().user_version;
-    check(version === 0 || version === 1, 'schema_mismatch', 'Unsupported station database version');
+    check(version === 0 || version === 1 || version === 2, 'schema_mismatch', 'Unsupported station database version');
     db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
     transaction(db, 'BEGIN IMMEDIATE', () => {
       if (!version) {
-        db.exec(SCHEMA + 'PRAGMA user_version = 1;');
+        db.exec(SCHEMA + 'PRAGMA user_version = 2;');
+      } else if (version === 1) {
+        db.exec(`
+          ALTER TABLE station ADD COLUMN sub_generation INTEGER NOT NULL DEFAULT 0;
+          CREATE TABLE IF NOT EXISTS grants (
+            root_serial INTEGER NOT NULL REFERENCES revisions(serial),
+            grant_serial INTEGER NOT NULL,
+            "group" TEXT NOT NULL,
+            profile TEXT NOT NULL,
+            public_key TEXT NOT NULL,
+            key_fingerprint TEXT NOT NULL,
+            zones TEXT NOT NULL,
+            not_before INTEGER NOT NULL,
+            not_after INTEGER NOT NULL,
+            PRIMARY KEY(root_serial, grant_serial)
+          ) STRICT;
+          CREATE TABLE IF NOT EXISTS sub_revisions (
+            grant_serial INTEGER NOT NULL,
+            serial INTEGER NOT NULL,
+            digest TEXT NOT NULL,
+            signed TEXT NOT NULL,
+            staged_at INTEGER NOT NULL,
+            PRIMARY KEY(grant_serial, serial)
+          ) STRICT;
+          CREATE TABLE IF NOT EXISTS sub_state (
+            grant_serial INTEGER PRIMARY KEY,
+            high_water INTEGER NOT NULL DEFAULT 0,
+            active INTEGER,
+            staged INTEGER,
+            last_change INTEGER NOT NULL DEFAULT 0
+          ) STRICT;
+          CREATE TABLE IF NOT EXISTS delegation_changes (
+            id INTEGER PRIMARY KEY,
+            at INTEGER NOT NULL,
+            operation TEXT NOT NULL,
+            root_serial INTEGER,
+            grant_serial INTEGER NOT NULL,
+            sub_serial INTEGER,
+            prior_sub_serial INTEGER,
+            details TEXT NOT NULL
+          ) STRICT;
+          PRAGMA user_version = 2;
+        `);
       }
       db.prepare(`INSERT INTO station(singleton, name, signer) VALUES (1, ?, ?)
         ON CONFLICT(singleton) DO NOTHING`).run(name, signer);
@@ -96,6 +176,23 @@ export function openRepository(path, name, signer) {
 export function recordChange(q, at, operation, serial, previous, details) {
   q.run('INSERT INTO changes(at, operation, serial, prior_serial, details) VALUES (?, ?, ?, ?, ?)',
     at, operation, serial, previous, JSON.stringify(details));
+}
+
+export function recordDelegationChange(q, at, operation, rootSerial, grantSerial, subSerial, priorSub, details) {
+  q.run(`INSERT INTO delegation_changes(at, operation, root_serial, grant_serial, sub_serial,
+    prior_sub_serial, details) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  at, operation, rootSerial, grantSerial, subSerial, priorSub, JSON.stringify(details));
+}
+
+export function delegationChangePage(q, after, limit) {
+  const candidates = q.all('SELECT * FROM delegation_changes WHERE id > ? ORDER BY id LIMIT ?',
+    after, limit + 1);
+  const items = candidates.slice(0, limit).map((row) => ({
+    id: row.id, at: row.at, operation: row.operation, rootSerial: row.root_serial,
+    grantSerial: row.grant_serial, subSerial: row.sub_serial,
+    previousSubSerial: row.prior_sub_serial, facts: JSON.parse(row.details),
+  }));
+  return { items, after: items.at(-1)?.id ?? after, more: candidates.length > limit };
 }
 
 export function changePage(q, after, limit) {

@@ -63,7 +63,7 @@ test('withdrawal closes current DNS eligibility without reactivating a retained 
   assert.equal(y.station.status().highWater, 2);
   assert.throws(() => y.station.activate({ serial: 1, expectedActive: null }), { code: 'not_staged' });
   assert.deepEqual(y.station.audit(), { station: NAME, acceptedRevisions: 2, eventCount: 5,
-    consistent: true, issues: [] });
+    grantSnapshots: 0, subRevisions: 0, consistent: true, issues: [] });
 });
 
 test('record expiry shortens TTL and policy expiry is terminal once locally observed', (t) => {
@@ -169,7 +169,10 @@ test('operator explanation distinguishes inactive and staged policy from an actu
   assert.equal(stopped.activeSerial, null);
   assert.equal(stopped.stagedSerial, 4);
   assert.equal(stopped.response.code, 2);
-  assert.equal(stopped.selection, null);
+  assert.deepEqual(stopped.selection, {
+    matchedZones: [], grants: [], reserved: false, rootRecord: false, record: null,
+  });
+  assert.equal(stopped.provenance, null);
   assert.equal(y.station.counters(START, START + 60_000).rows.length, 0);
 });
 

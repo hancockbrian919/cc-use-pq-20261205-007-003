@@ -3,6 +3,7 @@ import {
   check, fields, fixedBase64, hostname, id, integer, inZone, ipv4, items,
   MAX_SERIAL, sortedUnique, timestamp,
 } from './shape.js';
+import { normalizeDelegations } from './delegation.js';
 
 const DOMAIN = 'exhibit-station.policy.v1';
 const MINUTE = 60_000;
@@ -38,8 +39,13 @@ function record(raw) {
   };
 }
 
+const ROOT_FIELDS = ['version', 'station', 'serial', 'notBefore', 'notAfter', 'profiles', 'records'];
+
 export function normalDocument(raw) {
-  fields(raw, ['version', 'station', 'serial', 'notBefore', 'notAfter', 'profiles', 'records'], 'policy');
+  check(raw !== null && typeof raw === 'object' && !Array.isArray(raw)
+    && ROOT_FIELDS.every((key) => Object.hasOwn(raw, key))
+    && Object.keys(raw).every((key) => ROOT_FIELDS.includes(key) || key === 'delegations'),
+  'invalid_shape', `policy needs fields ${ROOT_FIELDS.join(', ')} and optional delegations`);
   check(raw.version === 1, 'invalid_version', 'Expected policy format 1');
   const notBefore = timestamp(raw.notBefore, 'notBefore');
   const notAfter = timestamp(raw.notAfter, 'notAfter');
@@ -56,9 +62,10 @@ export function normalDocument(raw) {
     check(entry.startsAt >= notBefore && entry.endsAt <= notAfter, 'record_out_of_window',
       'Record window extends outside the policy');
   }
+  const delegations = normalizeDelegations(raw.delegations, profiles, notBefore, notAfter);
   return {
     version: 1, station: id(raw.station, 'station'), serial: integer(raw.serial, 1, MAX_SERIAL, 'serial'),
-    notBefore, notAfter, profiles, records,
+    notBefore, notAfter, profiles, records, delegations,
   };
 }
 
